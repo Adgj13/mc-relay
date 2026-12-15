@@ -19,7 +19,12 @@ export default async function handler(req, res) {
       !/^[0-9]{17,20}$/.test(channel) || digest(channel) !== DESTINATION) {
     return reply(503, "Not configured");
   }
-  if (req.method === "GET") return reply(200, "ftam-d-v1");
+  const label = (process.env.FTAM_D_LABEL || "").trim();
+  const hasLabel = /^[A-Za-z0-9][A-Za-z0-9 -]{0,39}$/.test(label);
+  if (req.method === "GET") {
+    res.setHeader("X-FTAM-Label", hasLabel ? "configured" : "default");
+    return reply(200, "ftam-d-v1");
+  }
   if (req.method !== "POST") return reply(405, "POST only");
   const key = req.headers["x-auth"];
   if (typeof key !== "string" || !/^[0-9a-f]{64}$/.test(key) ||
@@ -33,7 +38,7 @@ export default async function handler(req, res) {
   const content = body.boot <= 2
     ? "[SETUP " + body.boot + "/2] ComputerCraft d - " +
       (body.boot === 1 ? "in-game startup verified." : "automatic restart verified.")
-    : "[BOOT] ComputerCraft d - possible chunk load or computer reboot.";
+    : "[BOOT] " + (hasLabel ? label : "ComputerCraft d") + " - possible chunk load or computer reboot.";
   const nonce = digest("ftam-d/" + DEVICE + "/" + body.boot).slice(0, 24);
   try {
     const r = await fetch("https://discord.com/api/v10/channels/" + channel + "/messages", {
