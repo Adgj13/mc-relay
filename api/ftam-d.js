@@ -49,15 +49,47 @@ local function identify(key)
   assert(tonumber(machine)==id,"Code is for another computer")
   return (name:gsub("_"," ")).." (#"..id..")"
 end
-local function send(key,n)
-  local body = '{"id":'..id..',"boot":'..n..'}'
+local function legacy(key)
+  return #key==64 and key:match("^%x+$")
+end
+local function send(key,n,pulse)
+  local prefix = legacy(key) and "" or '"id":'..id..','
+  local extra = pulse and ',"pulse":'..pulse or ""
+  local body = '{'..prefix..'"boot":'..n..extra..'}'
   local r = http.post(url,body,{["Content-Type"]="application/json",["x-auth"]=key})
   if not r then return false end
   local reply = r.readAll()
   r.close()
-  return reply=="d-ok-"..n
+  return reply=="d-ok-"..n..(pulse and "-"..pulse or "")
 end
-if mode=="install-d2" and source then
+if mode=="upgrade-d3" and source then
+  local old = get("/startup"):gsub("\r\n","\n"):gsub("\n+$","")
+  local hash = 0
+  for i=1,#old do hash=(hash*131+old:byte(i))%2147483647 end
+  local key = get(auth)
+  if legacy(key) then
+    assert(#old==1046 and hash==2007365433,"Unexpected original startup")
+  else
+    identify(key)
+    assert(#old==1973 and hash==344202048,"Unexpected named startup")
+  end
+  assert(tonumber(get(count)),"Missing boot counter")
+  local bak,tmp="/startup.before30","/ftamd.tmp"
+  assert(not fs.exists(bak) and not fs.exists(tmp),"Backup or temp exists")
+  put(tmp,source)
+  fs.move("/startup",bak)
+  local ok=pcall(fs.move,tmp,"/startup")
+  if not ok or not fs.exists("/startup") then
+    if not fs.exists("/startup") then fs.move(bak,"/startup") end
+    error("Upgrade failed")
+  end
+  assert(get("/startup")==source,"Startup mismatch")
+  print("Backup verified. Rebooting.")
+  sleep(1)
+  os.reboot()
+  return
+end
+if mode=="install-d3" and source then
   for _,p in ipairs({"/startup","/startup.lua",auth,count,"/ftamd.tmp"}) do
     assert(not fs.exists(p),"Already exists: "..p)
   end
@@ -74,22 +106,35 @@ if mode=="install-d2" and source then
   return
 end
 local key = get(auth)
-local name = identify(key)
+local name = legacy(key) and "ComputerCraft d" or identify(key)
 local n = (fs.exists(count) and assert(tonumber(get(count)),"Invalid boot count") or 0)+1
 put(count,tostring(n))
 print(name.." | boot "..n)
-local sent = false
-for _,delay in ipairs({0,5,15,30,60}) do
-  if delay>0 then print("Retry in "..delay.."s") sleep(delay) end
-  if send(key,n) then sent=true break end
+local start = os.clock()
+local function deliver(pulse)
+  local ok, result = pcall(send,key,n,pulse)
+  if not ok and tostring(result):find("Terminated",1,true) then error("Terminated",0) end
+  return ok and result
 end
-if sent then
-  print("Discord d confirmed | boot "..n)
-  print("Leave powered on. Waiting for reload.")
-else
-  print("No receipt. Check connection and code.")
+local function waitUntil(t)
+  local delay = t-os.clock()
+  if delay>0 then sleep(delay) end
 end
-while true do sleep(3600) end`;
+local sent = deliver()
+for _,at in ipairs({5,15}) do
+  if sent or os.clock()-start>=25 then break end
+  waitUntil(start+at)
+  sent = deliver()
+end
+print(sent and "Discord d confirmed | boot "..n or "No boot receipt")
+print("Heartbeats every 30s while loaded.")
+local pulse = 0
+while true do
+  pulse = math.max(pulse+1,math.floor((os.clock()-start)/30)+1)
+  waitUntil(start+pulse*30)
+  local ok = deliver(pulse)
+  print((ok and "Discord d confirmed" or "No receipt").." | "..(pulse*30).."s")
+end`;
 
 export default async function handler(req, res) {
   res.setHeader("Cache-Control", "no-store");
@@ -109,7 +154,7 @@ export default async function handler(req, res) {
   const hasLabel = /^[A-Za-z0-9][A-Za-z0-9 -]{0,39}$/.test(label);
   if (req.method === "GET") {
     res.setHeader("X-FTAM-Label", hasLabel ? "configured" : "default");
-    if (new URL(req.url || "/", "https://local.invalid").searchParams.get("client") === "2") {
+    if (new URL(req.url || "/", "https://local.invalid").searchParams.get("client") === "3") {
       res.setHeader("Content-Type", "text/plain; charset=utf-8");
       return reply(200, client);
     }
@@ -120,19 +165,25 @@ export default async function handler(req, res) {
   if (!device) return reply(403, "Denied");
   // The request body cannot select a name, a message or a destination.
   const body = req.body;
-  const fields = device.legacy ? 1 : 2;
+  const periodic = body != null && Object.hasOwn(body, "pulse");
+  if (periodic && (!Number.isSafeInteger(body.pulse) || body.pulse < 1 ||
+      body.pulse > 2147483647 || body.boot === 0)) return reply(400, "Invalid pulse");
+  const fields = (device.legacy ? 1 : 2) + (periodic ? 1 : 0);
   if (!body || Object.keys(body).length !== fields || (!device.legacy && body.id !== device.id) ||
       !Number.isSafeInteger(body.boot) || body.boot < (device.legacy ? 1 : 0) ||
       body.boot > 2147483647) return reply(400, "Invalid boot");
   // A new computer verifies its code before writing startup. This sends no alert.
   if (body.boot === 0) return reply(200, "d-ok-0");
   const site = device.legacy ? (hasLabel ? label : "ComputerCraft d") : device.label;
-  const content = device.legacy && body.boot <= 2
+  const content = periodic
+    ? "[STILL LOADED] " + site + " - " + body.pulse * 30 + "s since startup."
+    : device.legacy && body.boot <= 2
     ? "[SETUP " + body.boot + "/2] ComputerCraft d - " +
       (body.boot === 1 ? "in-game startup verified." : "automatic restart verified.")
     : "[BOOT] " + site + " - possible chunk load or computer reboot.";
   const identity = device.legacy ? DEVICE : "cc-" + device.id;
-  const nonce = digest("ftam-d/" + identity + "/" + body.boot).slice(0, 24);
+  const event = String(body.boot) + (periodic ? "-" + body.pulse : "");
+  const nonce = digest("ftam-d/" + identity + "/" + event).slice(0, 24);
   try {
     const r = await fetch("https://discord.com/api/v10/channels/" + channel + "/messages", {
       method: "POST", redirect: "error", signal: AbortSignal.timeout(8000),
@@ -140,13 +191,14 @@ export default async function handler(req, res) {
         "Content-Type": "application/json",
         "Authorization": "Bot " + process.env.DISCORD_BOT_TOKEN
       },
-      body: JSON.stringify({ content, nonce, enforce_nonce: true, allowed_mentions: { parse: [] } })
+      body: JSON.stringify({ content, nonce, enforce_nonce: true, allowed_mentions: { parse: [] },
+        ...(periodic ? { flags: 4096 } : {}) })
     });
     if (!r.ok) return reply(r.status === 429 ? 429 : 502, "Delivery failed");
     const posted = await r.json();
     if (posted.channel_id !== channel || posted.content !== content ||
         posted.author?.bot !== true || !posted.id) return reply(502, "No receipt");
-    return reply(200, "d-ok-" + body.boot);
+    return reply(200, "d-ok-" + event);
   } catch {
     return reply(502, "Delivery unavailable");
   }
